@@ -1,0 +1,1053 @@
+1. application.properties (JWT Configuration)
+
+# JWT Configuration
+jwt.secret=a_very_long_and_complex_secret_key_that_should_be_at_least_32_characters_for_HS256_security_best_practice_use_a_strong_random_string_in_production
+jwt.expiration.ms=3600000        # Access token expiration: 1 hour (3600 * 1000 ms)
+jwt.refreshExpiration.ms=604800000 # Refresh token expiration: 7 days (7 * 24 * 3600 * 1000 ms)
+
+2. JwtUtil.java (JWT Token Creation and Validation)
+
+@Component
+public class JwtUtil {
+
+    private static final Logger logger = LoggerFactory.getLogger(JwtUtil.class);
+
+    @Value("${jwt.secret}")
+    private String jwtSecret;
+
+    @Value("${jwt.expiration.ms}")
+    private int jwtExpirationMs;
+
+    @Value("${jwt.refreshExpiration.ms}")
+    private int jwtRefreshExpirationMs;
+
+    private SecretKey getSigningKey() {
+        // Use HS256 for symmetric key, suitable for authentication server
+        return Keys.hmacShaKeyFor(jwtSecret.getBytes(StandardCharsets.UTF_8));
+    }
+
+    /**
+     * Generates an access token for the authenticated user.
+     * @param authentication The authenticated user's object.
+     * @return A signed JWT string.
+     */
+    public String generateJwtToken(Authentication authentication) {
+        UserDetails userPrincipal = (UserDetails) authentication.getPrincipal();
+
+        // Get roles/authorities
+        List<String> roles = userPrincipal.getAuthorities().stream()
+                .map(GrantedAuthority::getAuthority)
+                .collect(Collectors.toList());
+
+        return Jwts.builder()
+                .setSubject(userPrincipal.getUsername()) // Subject: username
+                .claim("roles", roles) // Custom claim for roles
+                .setIssuedAt(new Date())
+                .setExpiration(new Date((new Date()).getTime() + jwtExpirationMs))
+                .signWith(getSigningKey(), SignatureAlgorithm.HS256) // Sign with your secret key
+                .compact();
+    }
+
+    /**
+     * Generates a refresh token.
+     * @param username The username for whom the refresh token is generated.
+     * @return A signed JWT string for refresh token.
+     */
+    public String generateRefreshToken(String username) {
+        return Jwts.builder()
+                .setSubject(username)
+                .setIssuedAt(new Date())
+                .setExpiration(new Date((new Date()).getTime() + jwtRefreshExpirationMs))
+                .signWith(getSigningKey(), SignatureAlgorithm.HS256)
+                .compact();
+    }
+
+    /**
+     * Extracts username from JWT token.
+     * @param token The JWT string.
+     * @return Username from the token.
+     */
+    public String getUserNameFromJwtToken(String token) {
+        return Jwts.parserBuilder().setSigningKey(getSigningKey()).build()
+                .parseClaimsJws(token)
+                .getBody().getSubject();
+    }
+
+    /**
+     * Validates a JWT token.
+     * @param authToken The JWT string.
+     * @return True if valid, false otherwise.
+     */
+    public boolean validateJwtToken(String authToken) {
+        try {
+            Jwts.parserBuilder().setSigningKey(getSigningKey()).build().parseClaimsJws(authToken);
+            return true;
+        } catch (MalformedJwtException e) {
+            logger.error("Invalid JWT token: {}", e.getMessage());
+        } catch (ExpiredJwtException e) {
+            logger.error("JWT token is expired: {}", e.getMessage());
+        } catch (UnsupportedJwtException e) {
+            logger.error("JWT token is unsupported: {}", e.getMessage());
+        } catch (IllegalArgumentException e) {
+            logger.error("JWT claims string is empty: {}", e.getMessage());
+        }
+        return false;
+    }
+
+    /**
+     * Extracts all claims from a JWT token.
+     * @param token The JWT string.
+     * @return Claims object.
+     */
+    public Claims getAllClaimsFromJwtToken(String token) {
+        return Jwts.parserBuilder().setSigningKey(getSigningKey()).build()
+                .parseClaimsJws(token)
+                .getBody();
+    }
+}
+
+
+3. JwtAuthenticationFilter.java (Custom JWT Filter)
+package com.example.yourproject.security.jwt;
+
+import com.example.yourproject.security.service.CustomUserDetailsService;
+import jakarta.servlet.FilterChain;
+import jakarta.servlet.ServletException;
+import jakarta.servlet.http.HttpServletRequest;
+import jakarta.servlet.http.HttpServletResponse;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
+import org.springframework.beans.factory.annotation.Autowired;
+import org.springframework.security.authentication.UsernamePasswordAuthenticationToken;
+import org.springframework.security.core.context.SecurityContextHolder;
+import org.springframework.security.core.userdetails.UserDetails;
+import org.springframework.security.web.authentication.WebAuthenticationDetailsSource;
+import org.springframework.util.StringUtils;
+import org.springframework.web.filter.OncePerRequestFilter;
+
+import java.io.IOException;
+
+// This class will be instantiated as a bean in SecurityConfig and added to the filter chain.
+public class JwtAuthenticationFilter extends OncePerRequestFilter {
+
+    @Autowired
+    private JwtUtil jwtUtil;
+
+    @Autowired
+    private CustomUserDetailsService userDetailsService;
+
+    private static final Logger logger = LoggerFactory.getLogger(JwtAuthenticationFilter.class);
+
+    @Override
+    protected void doFilterInternal(HttpServletRequest request, HttpServletResponse response, FilterChain filterChain)
+            throws ServletException, IOException {
+        try {
+            // 1. Extract JWT from Authorization header
+            String jwt = parseJwt(request);
+
+            if (jwt != null && jwtUtil.validateJwtToken(jwt)) {
+                // 2. If JWT is valid, extract username
+                String username = jwtUtil.getUserNameFromJwtToken(jwt);
+
+                // 3. Load UserDetails (username and roles) from UserDetailsService
+                //    This validates the user still exists and their account status (enabled, locked, etc.)
+                UserDetails userDetails = userDetailsService.loadUserByUsername(username);
+
+                // 4. Create an authenticated token
+                //    No credentials (password) are passed as the JWT itself is the proof of authentication
+                UsernamePasswordAuthenticationToken authentication =
+                        new UsernamePasswordAuthenticationToken(
+                                userDetails,
+                                null, // Credentials are null for JWT authenticated tokens
+                                userDetails.getAuthorities());
+
+                authentication.setDetails(new WebAuthenticationDetailsSource().buildDetails(request));
+
+                // 5. Set the Authentication object in SecurityContextHolder
+                //    This makes the user authenticated for the current request
+                SecurityContextHolder.getContext().setAuthentication(authentication);
+            }
+        } catch (Exception e) {
+            logger.error("Cannot set user authentication: {}", e.getMessage());
+            // This exception could be caught by a custom AuthenticationEntryPoint
+            // if configured to handle filter exceptions.
+        }
+
+        // Continue the filter chain to the next filter or to the controller
+        filterChain.doFilter(request, response);
+    }
+
+    /**
+     * Extracts the JWT from the "Authorization: Bearer <token>" header.
+     */
+    private String parseJwt(HttpServletRequest request) {
+        String headerAuth = request.getHeader("Authorization");
+
+        if (StringUtils.hasText(headerAuth) && headerAuth.startsWith("Bearer ")) {
+            return headerAuth.substring(7); // Remove "Bearer " prefix
+        }
+        return null;
+    }
+}
+
+
+4. SecurityConfig.java (Integrating JWT)
+package com.example.yourproject.config;
+
+import com.example.yourproject.security.CustomAccessDeniedHandler;
+import com.example.yourproject.security.CustomBasicAuthenticationEntryPoint; // Use this for all 401s
+import com.example.yourproject.security.jwt.JwtAuthenticationFilter; // Import your JWT filter
+import com.example.yourproject.security.service.CustomUserDetailsService;
+import org.springframework.context.annotation.Bean;
+import org.springframework.context.annotation.Configuration;
+import org.springframework.security.authentication.AuthenticationManager;
+import org.springframework.security.authentication.dao.DaoAuthenticationProvider;
+import org.springframework.security.config.annotation.authentication.configuration.AuthenticationConfiguration;
+import org.springframework.security.config.annotation.method.configuration.EnableMethodSecurity;
+import org.springframework.security.config.annotation.web.builders.HttpSecurity;
+import org.springframework.security.config.annotation.web.configuration.EnableWebSecurity;
+import org.springframework.security.config.http.SessionCreationPolicy; // For stateless
+import org.springframework.security.crypto.bcrypt.BCryptPasswordEncoder;
+import org.springframework.security.crypto.password.PasswordEncoder;
+import org.springframework.security.web.SecurityFilterChain;
+import org.springframework.security.web.authentication.UsernamePasswordAuthenticationFilter; // For filter ordering
+import org.springframework.security.config.annotation.web.configurers.AbstractHttpConfigurer; // For csrf disable
+
+@Configuration
+@EnableWebSecurity
+@EnableMethodSecurity(prePostEnabled = true) // Enable @PreAuthorize, @PostAuthorize
+public class SecurityConfig {
+
+    private final CustomUserDetailsService userDetailsService;
+    private final CustomBasicAuthenticationEntryPoint authenticationEntryPoint; // Renamed from Basic to general 401
+    private final CustomAccessDeniedHandler accessDeniedHandler;
+
+    public SecurityConfig(CustomUserDetailsService userDetailsService,
+                          CustomBasicAuthenticationEntryPoint authenticationEntryPoint,
+                          CustomAccessDeniedHandler accessDeniedHandler) {
+        this.userDetailsService = userDetailsService;
+        this.authenticationEntryPoint = authenticationEntryPoint;
+        this.accessDeniedHandler = accessDeniedHandler;
+    }
+
+    // Bean for JWT Authentication Filter
+    @Bean
+    public JwtAuthenticationFilter authenticationJwtTokenFilter() {
+        return new JwtAuthenticationFilter();
+    }
+
+    @Bean
+    public SecurityFilterChain securityFilterChain(HttpSecurity http) throws Exception {
+        http
+                .csrf(AbstractHttpConfigurer::disable) // For REST APIs, often disabled
+                .exceptionHandling(exceptions -> exceptions
+                        .authenticationEntryPoint(authenticationEntryPoint) // Use for all 401 Unauthorized
+                        .accessDeniedHandler(accessDeniedHandler) // Use for all 403 Forbidden
+                )
+                .sessionManagement(session -> session
+                        .sessionCreationPolicy(SessionCreationPolicy.STATELESS) // Crucial for JWT: no sessions
+                )
+                .authorizeHttpRequests(authorize -> authorize
+                        // Allow public access to custom login endpoint
+                        .requestMatchers("/api/auth/login").permitAll()
+                        // Allow H2 console for development (Disable in production!)
+                        .requestMatchers("/h2-console/**").permitAll()
+
+                        // Role-based access control for other endpoints
+                        .requestMatchers("/api/admin/**").hasRole("ADMIN")
+                        .requestMatchers("/api/users/**").hasAnyRole("USER", "ADMIN")
+                        .requestMatchers("/api/books/**").hasAnyRole("USER", "ADMIN")
+
+                        // All other requests require authentication
+                        .anyRequest().authenticated()
+                );
+                // .httpBasic(withDefaults()); // Remove if not using Basic Auth at all, or configure only for /login if desired
+
+        // Add our custom JWT filter BEFORE Spring Security's default UsernamePasswordAuthenticationFilter
+        // This ensures our JWT is processed first for authentication.
+        http.addFilterBefore(authenticationJwtTokenFilter(), UsernamePasswordAuthenticationFilter.class);
+
+        // Required for H2 console frames to work if CSRF is disabled
+        http.headers(headers -> headers.frameOptions(frameOptions -> frameOptions.sameOrigin()));
+
+        return http.build();
+    }
+
+    @Bean
+    public PasswordEncoder passwordEncoder() {
+        return new BCryptPasswordEncoder();
+    }
+
+    // Explicitly configure DaoAuthenticationProvider to use our CustomUserDetailsService and PasswordEncoder
+    @Bean
+    public DaoAuthenticationProvider authenticationProvider() {
+        DaoAuthenticationProvider authProvider = new DaoAuthenticationProvider();
+        authProvider.setUserDetailsService(userDetailsService);
+        authProvider.setPasswordEncoder(passwordEncoder());
+        return authProvider;
+    }
+
+    // Expose AuthenticationManager (useful for manual authentication in custom login endpoints)
+    @Bean
+    public AuthenticationManager authenticationManager(AuthenticationConfiguration authConfig) throws Exception {
+        return authConfig.getAuthenticationManager();
+    }
+}
+
+5. AuthController.java (Login Endpoint for JWT Issuance)
+
+package com.example.yourproject.controller;
+
+import com.example.yourproject.dto.LoginRequest;
+import com.example.yourproject.dto.JwtResponse; // New DTO for JWT response
+import com.example.yourproject.security.jwt.JwtUtil; // Import JwtUtil
+import org.springframework.beans.factory.annotation.Autowired;
+import org.springframework.http.ResponseEntity;
+import org.springframework.security.authentication.AuthenticationManager;
+import org.springframework.security.authentication.UsernamePasswordAuthenticationToken;
+import org.springframework.security.core.Authentication;
+import org.springframework.security.core.context.SecurityContextHolder;
+import org.springframework.security.core.userdetails.UserDetails;
+import org.springframework.web.bind.annotation.PostMapping;
+import org.springframework.web.bind.annotation.RequestBody;
+import org.springframework.web.bind.annotation.RequestMapping;
+import org.springframework.web.bind.annotation.RestController;
+
+import java.util.List;
+import java.util.stream.Collectors;
+
+@RestController
+@RequestMapping("/api/auth")
+public class AuthController {
+
+    @Autowired
+    private AuthenticationManager authenticationManager;
+
+    @Autowired
+    private JwtUtil jwtUtil; // Inject JwtUtil
+
+    @PostMapping("/login")
+    public ResponseEntity<?> authenticateUser(@RequestBody LoginRequest loginRequest) {
+        // Authenticate the user using username and password
+        Authentication authentication = authenticationManager.authenticate(
+                new UsernamePasswordAuthenticationToken(loginRequest.getUsername(), loginRequest.getPassword()));
+
+        // Set the authenticated object in SecurityContextHolder (optional for stateless, but good practice for event listeners)
+        SecurityContextHolder.getContext().setAuthentication(authentication);
+
+        // Generate JWT token
+        String jwt = jwtUtil.generateJwtToken(authentication);
+
+        // Extract UserDetails and roles for the response
+        UserDetails userDetails = (UserDetails) authentication.getPrincipal();
+        List<String> roles = userDetails.getAuthorities().stream()
+                .map(item -> item.getAuthority())
+                .collect(Collectors.toList());
+
+        // Return the JWT token in the response
+        return ResponseEntity.ok(new JwtResponse(jwt, userDetails.getUsername(), roles));
+    }
+}
+
+5.JwtResponse
+package com.example.yourproject.dto;
+
+import lombok.AllArgsConstructor;
+import lombok.Data;
+import lombok.NoArgsConstructor;
+
+import java.util.List;
+
+@Data
+@NoArgsConstructor
+@AllArgsConstructor
+public class JwtResponse {
+    private String token;
+    private String type = "Bearer"; // Standard token type
+    private String username;
+    private List<String> roles;
+
+    public JwtResponse(String accessToken, String username, List<String> roles) {
+        this.token = accessToken;
+        this.username = username;
+        this.roles = roles;
+    }
+}
+
+
+Next
+
+2. application.properties
+Define your JWT secret key and token expiration time.
+
+src/main/resources/application.properties
+
+Properties
+
+# JWT Configuration
+jwt.secret=yourVeryStrongAndLongSecretKeyForJWTAuthenticationWhichShouldBeAtLeast32CharactersLong
+jwt.expiration=3600000 # 1 hour in milliseconds (e.g., 15 minutes for production, 900000)
+
+# Server Port
+server.port=8080
+
+# H2 Console (for development/testing)
+spring.h2.console.enabled=true
+spring.h2.console.path=/h2-console
+spring.datasource.url=jdbc:h2:mem:yourdb;DB_CLOSE_DELAY=-1;DB_CLOSE_ON_EXIT=FALSE
+spring.datasource.driverClassName=org.h2.Driver
+spring.datasource.username=sa
+spring.datasource.password=password
+spring.jpa.database-platform=org.hibernate.dialect.H2Dialect
+spring.jpa.hibernate.ddl-auto=update
+
+# Logging Configuration (for audit logs or general debugging)
+logging.level.com.example.yourproject=INFO
+logging.level.AUDIT_LOG=INFO
+logging.file.name=logs/application.log
+Best Practice Alert:
+
+jwt.secret: This MUST be a very long, strong, and randomly generated string. Never hardcode it in production. Use environment variables, a secrets management service (like Vault, AWS Secrets Manager), or Spring Cloud Config. The current example value is long, but it's an example, not a truly secure generated secret.
+jwt.expiration: Keep access tokens short-lived (e.g., 15-30 minutes) and use refresh tokens for longer sessions (not covered in this initial code for simplicity).
+3. JwtUtil.java (JWT Utility Class)
+This class handles the creation and validation of JWTs.
+
+src/main/java/com/example/yourproject/security/JwtUtil.java
+
+Java
+
+package com.example.yourproject.security;
+
+import io.jsonwebtoken.Claims;
+import io.jsonwebtoken.Jwts;
+import io.jsonwebtoken.SignatureAlgorithm;
+import io.jsonwebtoken.io.Decoders;
+import io.jsonwebtoken.security.Keys;
+import org.springframework.beans.factory.annotation.Value;
+import org.springframework.security.core.userdetails.UserDetails;
+import org.springframework.stereotype.Component;
+
+import java.security.Key;
+import java.util.Date;
+import java.util.HashMap;
+import java.util.Map;
+import java.util.function.Function;
+
+@Component
+public class JwtUtil {
+
+    @Value("${jwt.secret}")
+    private String SECRET_KEY;
+
+    @Value("${jwt.expiration}")
+    private long EXPIRATION_TIME; // in milliseconds
+
+    // Retrieve username from JWT token
+    public String extractUsername(String token) {
+        return extractClaim(token, Claims::getSubject);
+    }
+
+    // Retrieve expiration date from JWT token
+    public Date extractExpiration(String token) {
+        return extractClaim(token, Claims::getExpiration);
+    }
+
+    public <T> T extractClaim(String token, Function<Claims, T> claimsResolver) {
+        final Claims claims = extractAllClaims(token);
+        return claimsResolver.apply(claims);
+    }
+
+    // For retrieving any information from token we will need the secret key
+    private Claims extractAllClaims(String token) {
+        return Jwts
+                .parserBuilder()
+                .setSigningKey(getSigningKey())
+                .build()
+                .parseClaimsJws(token)
+                .getBody();
+    }
+
+    // Check if the token has expired
+    private Boolean isTokenExpired(String token) {
+        return extractExpiration(token).before(new Date());
+    }
+
+    // Generate token for user
+    public String generateToken(UserDetails userDetails) {
+        Map<String, Object> claims = new HashMap<>();
+        // You can add custom claims here, e.g., user roles:
+        claims.put("roles", userDetails.getAuthorities().stream()
+                                    .map(grantedAuthority -> grantedAuthority.getAuthority())
+                                    .toList());
+        return createToken(claims, userDetails.getUsername());
+    }
+
+    // While creating the token -
+    // 1. Define claims of the token, like Issuer, Expiration, Subject, and the ID
+    // 2. Sign the JWT using the HS256 algorithm and secret key.
+    // 3. According to JWS Compact Serialization(https://tools.ietf.org/html/draft-ietf-jose-json-web-signature-41#section-3.1)
+    //    compaction of the JWT to a URL-safe string
+    private String createToken(Map<String, Object> claims, String subject) {
+        return Jwts.builder()
+                .setClaims(claims)
+                .setSubject(subject)
+                .setIssuedAt(new Date(System.currentTimeMillis()))
+                .setExpiration(new Date(System.currentTimeMillis() + EXPIRATION_TIME))
+                .signWith(getSigningKey(), SignatureAlgorithm.HS256) // Use HS256 algorithm
+                .compact();
+    }
+
+    // Validate token
+    public Boolean validateToken(String token, UserDetails userDetails) {
+        final String username = extractUsername(token);
+        return (username.equals(userDetails.getUsername()) && !isTokenExpired(token));
+    }
+
+    private Key getSigningKey() {
+        byte[] keyBytes = Decoders.BASE64.decode(SECRET_KEY);
+        return Keys.hmacShaKeyFor(keyBytes);
+    }
+}
+4. JwtAuthenticationFilter.java (Custom Filter)
+This filter will run for every incoming request (except paths excluded in SecurityConfig), extract the JWT, validate it, and set the authenticated user in Spring Security's context.
+
+src/main/java/com/example/yourproject/security/JwtAuthenticationFilter.java
+
+Java
+
+package com.example.yourproject.security;
+
+import com.example.yourproject.service.CustomUserDetailsService; // Assuming you have this
+import jakarta.servlet.FilterChain;
+import jakarta.servlet.ServletException;
+import jakarta.servlet.http.HttpServletRequest;
+import jakarta.servlet.http.HttpServletResponse;
+import org.springframework.beans.factory.annotation.Autowired;
+import org.springframework.security.authentication.UsernamePasswordAuthenticationToken;
+import org.springframework.security.core.context.SecurityContextHolder;
+import org.springframework.security.core.userdetails.UserDetails;
+import org.springframework.security.web.authentication.WebAuthenticationDetailsSource;
+import org.springframework.stereotype.Component;
+import org.springframework.web.filter.OncePerRequestFilter;
+
+import java.io.IOException;
+
+@Component
+public class JwtAuthenticationFilter extends OncePerRequestFilter {
+
+    @Autowired
+    private JwtUtil jwtUtil;
+
+    @Autowired
+    private CustomUserDetailsService userDetailsService; // To load user details from DB for validation
+
+    @Override
+    protected void doFilterInternal(HttpServletRequest request, HttpServletResponse response, FilterChain filterChain)
+            throws ServletException, IOException {
+
+        final String authorizationHeader = request.getHeader("Authorization");
+
+        String username = null;
+        String jwt = null;
+
+        // Check for Bearer token in the Authorization header
+        if (authorizationHeader != null && authorizationHeader.startsWith("Bearer ")) {
+            jwt = authorizationHeader.substring(7); // Extract the actual token
+            try {
+                username = jwtUtil.extractUsername(jwt);
+            } catch (Exception e) {
+                // Log and potentially handle specific JWT exceptions (expired, malformed, etc.)
+                logger.error("JWT Token Error: " + e.getMessage());
+                // Don't throw here, let the ExceptionTranslationFilter handle AuthenticationEntryPoint if needed
+            }
+        }
+
+        // If username is extracted and no authentication is currently set in SecurityContext
+        if (username != null && SecurityContextHolder.getContext().getAuthentication() == null) {
+
+            UserDetails userDetails = this.userDetailsService.loadUserByUsername(username);
+
+            // Validate the token against user details
+            if (jwtUtil.validateToken(jwt, userDetails)) {
+                // If token is valid, create an authentication object
+                UsernamePasswordAuthenticationToken usernamePasswordAuthenticationToken = new UsernamePasswordAuthenticationToken(
+                        userDetails, null, userDetails.getAuthorities());
+                usernamePasswordAuthenticationToken
+                        .setDetails(new WebAuthenticationDetailsSource().buildDetails(request));
+
+                // Set the authentication in the SecurityContext
+                SecurityContextHolder.getContext().setAuthentication(usernamePasswordAuthenticationToken);
+            } else {
+                logger.warn("JWT Token validation failed for user: " + username);
+            }
+        }
+        filterChain.doFilter(request, response); // Continue the filter chain
+    }
+}
+5. CustomBasicAuthenticationEntryPoint.java (Renamed to JwtAuthenticationEntryPoint.java for clarity)
+This class will handle unauthorized access attempts (e.g., no token, invalid token, or expired token) by sending a 401 Unauthorized response.
+
+src/main/java/com/example/yourproject/security/JwtAuthenticationEntryPoint.java
+
+Java
+
+package com.example.yourproject.security;
+
+import com.fasterxml.jackson.databind.ObjectMapper;
+import jakarta.servlet.ServletException;
+import jakarta.servlet.http.HttpServletRequest;
+import jakarta.servlet.http.HttpServletResponse;
+import org.springframework.http.MediaType;
+import org.springframework.security.core.AuthenticationException;
+import org.springframework.security.web.AuthenticationEntryPoint;
+import org.springframework.stereotype.Component;
+
+import java.io.IOException;
+import java.util.HashMap;
+import java.util.Map;
+
+@Component
+public class JwtAuthenticationEntryPoint implements AuthenticationEntryPoint {
+
+    private final ObjectMapper objectMapper = new ObjectMapper();
+
+    @Override
+    public void commence(HttpServletRequest request, HttpServletResponse response,
+                         AuthenticationException authException) throws IOException, ServletException {
+        System.err.println("Unauthorized access: " + authException.getMessage());
+
+        response.setContentType(MediaType.APPLICATION_JSON_VALUE);
+        response.setStatus(HttpServletResponse.SC_UNAUTHORIZED); // HTTP 401 Unauthorized
+
+        Map<String, Object> errorDetails = new HashMap<>();
+        errorDetails.put("timestamp", new java.util.Date());
+        errorDetails.put("status", HttpServletResponse.SC_UNAUTHORIZED);
+        errorDetails.put("error", "Unauthorized");
+        errorDetails.put("message", authException.getMessage()); // Or a more generic message
+        errorDetails.put("path", request.getRequestURI());
+
+        objectMapper.writeValue(response.getOutputStream(), errorDetails);
+    }
+}
+Note: You might rename CustomBasicAuthenticationEntryPoint to JwtAuthenticationEntryPoint to reflect its new purpose.
+
+6. SecurityConfig.java (Updated)
+This is the central configuration where you integrate the JWT filter and define security rules.
+
+src/main/java/com/example/yourproject/config/SecurityConfig.java
+
+Java
+
+package com.example.yourproject.config;
+
+import com.example.yourproject.service.CustomUserDetailsService;
+import com.example.yourproject.security.CustomAccessDeniedHandler; // Re-use the existing one
+import com.example.yourproject.security.JwtAuthenticationEntryPoint; // Import new EntryPoint
+import com.example.yourproject.security.JwtAuthenticationFilter; // Import new JWT Filter
+import org.springframework.beans.factory.annotation.Autowired;
+import org.springframework.context.annotation.Bean;
+import org.springframework.context.annotation.Configuration;
+import org.springframework.security.authentication.AuthenticationManager;
+import org.springframework.security.authentication.dao.DaoAuthenticationProvider;
+import org.springframework.security.config.annotation.authentication.configuration.AuthenticationConfiguration;
+import org.springframework.security.config.annotation.method.configuration.EnableMethodSecurity;
+import org.springframework.security.config.annotation.web.builders.HttpSecurity;
+import org.springframework.security.config.annotation.web.configuration.EnableWebSecurity;
+import org.springframework.security.config.http.SessionCreationPolicy;
+import org.springframework.security.crypto.bcrypt.BCryptPasswordEncoder;
+import org.springframework.security.crypto.password.PasswordEncoder;
+import org.springframework.security.web.SecurityFilterChain;
+import org.springframework.security.web.authentication.UsernamePasswordAuthenticationFilter; // For filter ordering
+
+@Configuration
+@EnableWebSecurity
+@EnableMethodSecurity(prePostEnabled = true) // Enable method-level security with @PreAuthorize
+public class SecurityConfig {
+
+    private final CustomUserDetailsService userDetailsService;
+    private final JwtAuthenticationEntryPoint jwtAuthenticationEntryPoint; // Use the new JWT EntryPoint
+    private final CustomAccessDeniedHandler accessDeniedHandler; // Still useful for 403 Forbidden
+    private final JwtAuthenticationFilter jwtAuthenticationFilter; // Inject the JWT filter
+
+    public SecurityConfig(CustomUserDetailsService userDetailsService,
+                          JwtAuthenticationEntryPoint jwtAuthenticationEntryPoint,
+                          CustomAccessDeniedHandler accessDeniedHandler,
+                          JwtAuthenticationFilter jwtAuthenticationFilter) {
+        this.userDetailsService = userDetailsService;
+        this.jwtAuthenticationEntryPoint = jwtAuthenticationEntryPoint;
+        this.accessDeniedHandler = accessDeniedHandler;
+        this.jwtAuthenticationFilter = jwtAuthenticationFilter;
+    }
+
+    @Bean
+    public PasswordEncoder passwordEncoder() {
+        return new BCryptPasswordEncoder();
+    }
+
+    @Bean
+    public DaoAuthenticationProvider authenticationProvider() {
+        DaoAuthenticationProvider authProvider = new DaoAuthenticationProvider();
+        authProvider.setUserDetailsService(userDetailsService);
+        authProvider.setPasswordEncoder(passwordEncoder());
+        return authProvider;
+    }
+
+    @Bean
+    public AuthenticationManager authenticationManager(AuthenticationConfiguration authConfig) throws Exception {
+        return authConfig.getAuthenticationManager();
+    }
+
+    @Bean
+    public SecurityFilterChain securityFilterChain(HttpSecurity http) throws Exception {
+        http
+            .csrf(csrf -> csrf.disable()) // CSRF is generally disabled for stateless APIs
+            .authorizeHttpRequests(authorize -> authorize
+                .requestMatchers("/api/auth/**").permitAll() // Allow unauthenticated access to auth endpoints
+                .requestMatchers("/h2-console/**").permitAll() // Allow H2 console for development
+                // Add any other public endpoints here
+                .anyRequest().authenticated() // All other requests require authentication
+            )
+            .exceptionHandling(exceptions -> exceptions
+                .authenticationEntryPoint(jwtAuthenticationEntryPoint) // Handles 401 Unauthorized
+                .accessDeniedHandler(accessDeniedHandler) // Handles 403 Forbidden
+            )
+            .sessionManagement(session -> session
+                .sessionCreationPolicy(SessionCreationPolicy.STATELESS) // Crucial for JWT (no session on server)
+            )
+            .authenticationProvider(authenticationProvider()) // Use our DAO authentication provider
+            // Add your custom JWT filter before Spring Security's default UsernamePasswordAuthenticationFilter
+            // This ensures JWT validation happens first for protected resources.
+            .addFilterBefore(jwtAuthenticationFilter, UsernamePasswordAuthenticationFilter.class);
+
+        // Required for H2 console frames to work if CSRF is disabled
+        http.headers(headers -> headers.frameOptions(frameOptions -> frameOptions.sameOrigin()));
+
+        return http.build();
+    }
+}
+Key Changes in SecurityConfig:
+
+sessionCreationPolicy(SessionCreationPolicy.STATELESS): This is critical for JWT. It tells Spring Security not to create or use HTTP sessions for authentication, making your API truly stateless.
+requestMatchers("/api/auth/**").permitAll(): Your /api/auth/login endpoint needs to be accessible without a JWT, as that's where you obtain the JWT.
+.authenticationEntryPoint(jwtAuthenticationEntryPoint): Your custom entry point for unauthorized responses.
+.addFilterBefore(jwtAuthenticationFilter, UsernamePasswordAuthenticationFilter.class): This injects your JWT filter into the Spring Security filter chain at the correct position. It ensures that your filter runs before the standard UsernamePasswordAuthenticationFilter, which would otherwise try to process username/password credentials from the request (which isn't what you want for JWT-authenticated requests).
+7. AuthController.java (Login Endpoint)
+This controller handles the user login request and, upon successful authentication, returns a JWT.
+
+src/main/java/com/example/yourproject.controller/AuthController.java
+
+Java
+
+package com.example.yourproject.controller;
+
+import com.example.yourproject.security.JwtUtil;
+import com.example.yourproject.service.CustomUserDetailsService; // Or just UserDetailsService
+import org.springframework.beans.factory.annotation.Autowired;
+import org.springframework.http.ResponseEntity;
+import org.springframework.security.authentication.AuthenticationManager;
+import org.springframework.security.authentication.UsernamePasswordAuthenticationToken;
+import org.springframework.security.core.Authentication;
+import org.springframework.security.core.userdetails.UserDetails;
+import org.springframework.web.bind.annotation.PostMapping;
+import org.springframework.web.bind.annotation.RequestBody;
+import org.springframework.web.bind.annotation.RequestMapping;
+import org.springframework.web.bind.annotation.RestController;
+
+import lombok.AllArgsConstructor;
+import lombok.Data;
+import lombok.NoArgsConstructor;
+
+// DTO for login request
+@Data
+@NoArgsConstructor
+@AllArgsConstructor
+class AuthRequest {
+    private String username;
+    private String password;
+}
+
+// DTO for login response
+@Data
+@NoArgsConstructor
+@AllArgsConstructor
+class AuthResponse {
+    private String jwtToken;
+    private String message;
+}
+
+@RestController
+@RequestMapping("/api/auth")
+public class AuthController {
+
+    @Autowired
+    private AuthenticationManager authenticationManager; // Inject Spring's AuthenticationManager
+
+    @Autowired
+    private JwtUtil jwtUtil; // Inject your JWT utility
+
+    @Autowired
+    private CustomUserDetailsService userDetailsService; // To load UserDetails after authentication
+
+    @PostMapping("/login")
+    public ResponseEntity<AuthResponse> authenticateUser(@RequestBody AuthRequest authRequest) {
+        try {
+            // Step 1: Authenticate the user using Spring Security's AuthenticationManager
+            // This will use your CustomUserDetailsService and PasswordEncoder
+            Authentication authentication = authenticationManager.authenticate(
+                    new UsernamePasswordAuthenticationToken(authRequest.getUsername(), authRequest.getPassword())
+            );
+
+            // If authentication is successful, generate JWT
+            final UserDetails userDetails = userDetailsService.loadUserByUsername(authRequest.getUsername());
+            final String jwt = jwtUtil.generateToken(userDetails);
+
+            return ResponseEntity.ok(new AuthResponse(jwt, "Login successful!"));
+
+        } catch (Exception e) {
+            // Handle authentication failures (e.g., bad credentials)
+            System.err.println("Authentication failed: " + e.getMessage());
+            return ResponseEntity.status(401).body(new AuthResponse(null, "Invalid username or password: " + e.getMessage()));
+        }
+    }
+
+    // Example of a protected endpoint (requires JWT)
+    @PostMapping("/test-protected")
+    // @PreAuthorize("hasRole('USER')") // Example: requiring a specific role
+    public ResponseEntity<String> testProtectedEndpoint() {
+        return ResponseEntity.ok("You accessed a protected endpoint with a valid JWT!");
+    }
+}
+8. User.java (Entity, assuming it implements UserDetails)
+Ensure your User entity correctly maps roles/authorities.
+
+src/main/java/com/example/yourproject/entity/User.java
+
+Java
+
+package com.example.yourproject.entity;
+
+import jakarta.persistence.*;
+import lombok.AllArgsConstructor;
+import lombok.Data;
+import lombok.NoArgsConstructor;
+import org.springframework.security.core.GrantedAuthority;
+import org.springframework.security.core.authority.SimpleGrantedAuthority;
+import org.springframework.security.core.userdetails.UserDetails;
+
+import java.util.Collection;
+import java.util.HashSet;
+import java.util.Set;
+import java.util.stream.Collectors;
+
+@Entity
+@Table(name = "users")
+@Data
+@NoArgsConstructor
+@AllArgsConstructor
+public class User implements UserDetails {
+
+    @Id
+    @GeneratedValue(strategy = GenerationType.IDENTITY)
+    private Long id;
+
+    @Column(unique = true, nullable = false)
+    private String username;
+
+    @Column(unique = true, nullable = false)
+    private String email;
+
+    @Column(nullable = false)
+    private String password;
+
+    @ManyToMany(fetch = FetchType.EAGER) // EAGER fetch for roles for UserDetails
+    @JoinTable(name = "user_roles",
+               joinColumns = @JoinColumn(name = "user_id"),
+               inverseJoinColumns = @JoinColumn(name = "role_id"))
+    private Set<Role> roles = new HashSet<>();
+
+    // --- UserDetails implementation ---
+    @Override
+    public Collection<? extends GrantedAuthority> getAuthorities() {
+        return roles.stream()
+                .map(role -> new SimpleGrantedAuthority(role.getName()))
+                .collect(Collectors.toList());
+    }
+
+    @Override
+    public boolean isAccountNonExpired() {
+        return true;
+    }
+
+    @Override
+    public boolean isAccountNonLocked() {
+        return true;
+    }
+
+    @Override
+    public boolean isCredentialsNonExpired() {
+        return true;
+    }
+
+    @Override
+    public boolean isEnabled() {
+        return true;
+    }
+    // --- End UserDetails implementation ---
+}
+9. Role.java (Entity)
+src/main/java/com/example/yourproject/entity/Role.java
+
+Java
+
+package com.example.yourproject.entity;
+
+import jakarta.persistence.*;
+import lombok.AllArgsConstructor;
+import lombok.Data;
+import lombok.NoArgsConstructor;
+
+@Entity
+@Table(name = "roles")
+@Data
+@NoArgsConstructor
+@AllArgsConstructor
+public class Role {
+    @Id
+    @GeneratedValue(strategy = GenerationType.IDENTITY)
+    private Long id;
+
+    @Column(unique = true, nullable = false)
+    private String name; // e.g., "ROLE_USER", "ROLE_ADMIN"
+}
+10. UserRepository.java (Repository)
+src/main/java/com/example/yourproject/repository/UserRepository.java
+
+Java
+
+package com.example.yourproject.repository;
+
+import com.example.yourproject.entity.User;
+import org.springframework.data.jpa.repository.JpaRepository;
+import java.util.Optional;
+
+public interface UserRepository extends JpaRepository<User, Long> {
+    Optional<User> findByUsername(String username);
+    Optional<User> findByEmail(String email);
+    Optional<User> findByUsernameOrEmail(String username, String email);
+}
+11. CustomUserDetailsService.java (Service)
+This is crucial for loading user details during the initial login and also for validating the JWT by retrieving user details based on the username from the token.
+
+src/main/java/com/example/yourproject/service/CustomUserDetailsService.java
+
+Java
+
+package com.example.yourproject.service;
+
+import com.example.yourproject.entity.User;
+import com.example.yourproject.repository.UserRepository;
+import org.springframework.beans.factory.annotation.Autowired;
+import org.springframework.security.core.userdetails.UserDetails;
+import org.springframework.security.core.userdetails.UserDetailsService;
+import org.springframework.security.core.userdetails.UsernameNotFoundException;
+import org.springframework.stereotype.Service;
+
+import java.util.Collections;
+
+@Service
+public class CustomUserDetailsService implements UserDetailsService {
+
+    @Autowired
+    private UserRepository userRepository;
+
+    @Override
+    public UserDetails loadUserByUsername(String usernameOrEmail) throws UsernameNotFoundException {
+        // Load user by username or email
+        User user = userRepository.findByUsernameOrEmail(usernameOrEmail, usernameOrEmail)
+                .orElseThrow(() -> new UsernameNotFoundException("User not found with username or email: " + usernameOrEmail));
+
+        // Note: Your User entity already implements UserDetails, so you can return it directly.
+        // If it didn't, you'd convert it like this:
+        // return new org.springframework.security.core.userdetails.User(user.getUsername(),
+        //                                                               user.getPassword(),
+        //                                                               user.getAuthorities());
+        return user; // Return your User entity which implements UserDetails
+    }
+}
+12. CommandLineRunner (for initial data)
+Optional, but useful for quickly populating roles and a test user for your application.
+
+src/main/java/com/example/yourproject/YourProjectApplication.java (Add to your main class)
+
+Java
+
+package com.example.yourproject;
+
+import com.example.yourproject.entity.Role;
+import com.example.yourproject.entity.User;
+import com.example.yourproject.repository.RoleRepository;
+import com.example.yourproject.repository.UserRepository;
+import org.springframework.boot.CommandLineRunner;
+import org.springframework.boot.SpringApplication;
+import org.springframework.boot.autoconfigure.SpringBootApplication;
+import org.springframework.context.annotation.Bean;
+import org.springframework.security.crypto.password.PasswordEncoder;
+import org.springframework.context.annotation.EnableAspectJAutoProxy; // Keep if using AOP for audit
+
+import java.util.HashSet;
+import java.util.Set;
+
+@SpringBootApplication
+@EnableAspectJAutoProxy // Keep if using AOP for audit logging
+public class YourProjectApplication {
+
+    public static void main(String[] args) {
+        SpringApplication.run(YourProjectApplication.class, args);
+    }
+
+    // CommandLineRunner to insert initial data (roles and a test user)
+    @Bean
+    public CommandLineRunner demoData(UserRepository userRepository, RoleRepository roleRepository, PasswordEncoder passwordEncoder) {
+        return args -> {
+            // Create roles if they don't exist
+            Role adminRole = roleRepository.findByName("ROLE_ADMIN")
+                                .orElseGet(() -> roleRepository.save(new Role(null, "ROLE_ADMIN")));
+            Role userRole = roleRepository.findByName("ROLE_USER")
+                                .orElseGet(() -> roleRepository.save(new Role(null, "ROLE_USER")));
+
+            // Create a test admin user if not exists
+            if (userRepository.findByUsername("admin").isEmpty()) {
+                Set<Role> adminRoles = new HashSet<>();
+                adminRoles.add(adminRole);
+                adminRoles.add(userRole); // Admin also has USER role for comprehensive testing
+                User admin = new User(null, "admin", "admin@example.com", passwordEncoder.encode("adminpass"), adminRoles);
+                userRepository.save(admin);
+                System.out.println("Admin user created: admin/adminpass");
+            }
+
+            // Create a test normal user if not exists
+            if (userRepository.findByUsername("user").isEmpty()) {
+                Set<Role> userRoles = new HashSet<>();
+                userRoles.add(userRole);
+                User normalUser = new User(null, "user", "user@example.com", passwordEncoder.encode("userpass"), userRoles);
+                userRepository.save(normalUser);
+                System.out.println("Normal user created: user/userpass");
+            }
+        };
+    }
+}
+
+
+
+Practice	Why
+✅ Use HMAC-SHA256 or RSA for signing	Secure token signature
+✅ Set short token expiry	Reduces risk if token is leaked
+✅ Use Refresh Tokens	For long-lived sessions without re-login
+✅ Avoid putting sensitive data in token	Anyone with token can decode payload
+✅ Use HTTPS always	Prevent token interception (MITM)
+✅ Handle expired/invalid token gracefully	Return 401 Unauthorized
+
+
+
+PROVIDE CODE FOR IMPLEMNETION OF oauth2  WITH BEST PRACTICE TO IMPLEMENT IT.
+
